@@ -168,3 +168,6 @@ window instead.
 
 Arke closes pull requests automatically for now (see `CONTRIBUTING.md`). It asks for an issue that
 says where in the code the cause is; the sections above have that.
+
+![example](/.github/assets/Screenshot-2027-01-01.png)
+
