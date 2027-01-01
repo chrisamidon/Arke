@@ -7,9 +7,10 @@
 //! in-memory stream and decoded with the `image` crate. Background threads only.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use arke_core::thumbs::Thumbnail;
-use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+use windows::Data::Pdf::{PdfDocument, PdfPage, PdfPageRenderOptions};
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -35,6 +36,30 @@ pub(crate) fn fit_page(page_w: f32, page_h: f32, max: (u32, u32)) -> (u32, u32) 
     (side(pw), side(ph))
 }
 
+/// How many times larger than asked Windows renders pages here (the bits of an `f32`), as last
+/// measured. On a scaled display it enlarges them (1.4 times was seen at 150 %), by an amount it
+/// says nowhere.
+static ENLARGED: AtomicU32 = AtomicU32::new(1f32.to_bits());
+
+/// What to ask for to get `want` pixels from a renderer that enlarges by `scale`.
+fn ask_for(want: (u32, u32), scale: f32) -> (u32, u32) {
+    let side = |v: u32| ((v as f32 / scale).round() as u32).max(1);
+    (side(want.0), side(want.1))
+}
+
+/// How much the renderer enlarged `asked` to `got`, when that isn't the `scale` it was asked with
+/// in mind. Never below 1: a page that came out smaller isn't asked for larger than wanted.
+fn other_scale(asked: (u32, u32), got: (u32, u32), scale: f32) -> Option<f32> {
+    // The longer side tells it best.
+    let (asked, got) = if asked.0 >= asked.1 {
+        (asked.0 as f32, got.0 as f32)
+    } else {
+        (asked.1 as f32, got.1 as f32)
+    };
+    let found = (got / asked).max(1.);
+    ((got - asked * scale).abs() > 1. && (found - scale).abs() > f32::EPSILON).then_some(found)
+}
+
 /// Renders one page. Opens the file through the Storage API, so it must be local content (the
 /// caller skips cloud placeholders).
 pub fn render_page(path: &Path, page: u32, max: (u32, u32)) -> Result<PdfRender, PlatformError> {
@@ -58,31 +83,47 @@ fn render(path: &Path, page: u32, max: (u32, u32)) -> Result<PdfRender, Platform
     let pdf_page = document.GetPage(page.min(pages - 1))?;
     // Size in device-independent pixels, already rotated
     let size = pdf_page.Size()?;
-    let (width, height) = fit_page(size.Width, size.Height, max);
+    let want = fit_page(size.Width, size.Height, max);
+    let scale = f32::from_bits(ENLARGED.load(Ordering::Relaxed));
+    let asked = ask_for(want, scale);
+    let mut image = render_at(&pdf_page, asked)?;
+    if let Some(found) = other_scale(asked, image.dimensions(), scale) {
+        // The first page, or the display's scale changed: once more at the right size, which the
+        // pages after it get at once.
+        log::debug!("Windows renders PDF pages {found} times as large as asked");
+        ENLARGED.store(found.to_bits(), Ordering::Relaxed);
+        image = render_at(&pdf_page, ask_for(want, found))?;
+    }
+    let _ = pdf_page.Close();
+    Ok(PdfRender {
+        pages,
+        image: Thumbnail {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        },
+    })
+}
+
+/// `page` as Windows renders it when asked for `width` × `height` pixels.
+fn render_at(
+    page: &PdfPage,
+    (width, height): (u32, u32),
+) -> Result<image::RgbaImage, PlatformError> {
     let options = PdfPageRenderOptions::new()?;
     options.SetDestinationWidth(width)?;
     options.SetDestinationHeight(height)?;
     let stream = InMemoryRandomAccessStream::new()?;
-    pdf_page
-        .RenderWithOptionsToStreamAsync(&stream, &options)?
+    page.RenderWithOptionsToStreamAsync(&stream, &options)?
         .join()?;
-    let _ = pdf_page.Close();
     let len = u32::try_from(stream.Size()?).map_err(|_too_big| PlatformError::Unsupported)?;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
     let loaded = reader.LoadAsync(len)?.join()?;
     let mut png = vec![0; loaded as usize];
     reader.ReadBytes(&mut png)?;
-    let decoded = arke_core::thumbs::load_image(&png, image::ImageFormat::Png)
+    Ok(arke_core::thumbs::load_image(&png, image::ImageFormat::Png)
         .map_err(|e| PlatformError::Io(std::io::Error::other(e)))?
-        .into_rgba8();
-    Ok(PdfRender {
-        pages,
-        image: Thumbnail {
-            width: decoded.width(),
-            height: decoded.height(),
-            rgba: decoded.into_raw(),
-        },
-    })
+        .into_rgba8())
 }
 
 #[cfg(test)]
@@ -98,6 +139,40 @@ mod tests {
         // Degenerate input still gives a drawable size, capped at the max side.
         assert_eq!(fit_page(0., 0., (0, 0)), (1, 1));
         assert_eq!(fit_page(10., 20., (100_000, 100_000)), (2048, MAX_SIDE));
+    }
+
+    /// Each row is what a renderer that enlarges by `real` gives: the scale is found once, then
+    /// kept until the display's changes, and pages come out as large as wanted.
+    #[test]
+    fn a_renderer_that_enlarges_is_asked_for_less() {
+        let give = |asked: (u32, u32), real: f32| {
+            let side = |v: u32| (v as f32 * real).round() as u32;
+            (side(asked.0), side(asked.1))
+        };
+        let mut scale = 1.;
+        for (want, real, measures) in [
+            ((400, 200), 1., false),
+            ((400, 200), 1.4, true),
+            ((353, 1001), 1.4, false),
+            ((2048, 4096), 1.8, true),
+            ((400, 200), 1., true),
+            ((399, 200), 1., false),
+        ] {
+            let mut asked = ask_for(want, scale);
+            let found = other_scale(asked, give(asked, real), scale);
+            assert_eq!(found.is_some(), measures, "{want:?} at {real}");
+            if let Some(found) = found {
+                scale = found;
+                asked = ask_for(want, scale);
+            }
+            let got = give(asked, real);
+            assert!(
+                got.0.abs_diff(want.0) <= 1 && got.1.abs_diff(want.1) <= 1,
+                "{got:?} for {want:?} at {real}"
+            );
+        }
+        // One that came out smaller isn't asked for again.
+        assert_eq!(other_scale((400, 200), (300, 150), 1.), None);
     }
 
     /// A minimal two-page PDF with a correct cross-reference table.
