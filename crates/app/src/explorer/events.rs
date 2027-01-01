@@ -75,6 +75,7 @@ impl Explorer {
                 self.set_places(places.into());
                 self.refresh_network_space();
                 crate::drive_looks::refresh(&self.services.shell, &self.places, cx);
+                crate::system_look::reread_places(cx);
                 self.folder_view_on_places(cx);
                 cx.notify();
             }

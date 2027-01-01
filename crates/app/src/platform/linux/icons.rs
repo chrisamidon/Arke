@@ -81,6 +81,8 @@ pub(crate) fn system_icon(of: &SystemIcon, px: u32) -> Option<Thumbnail> {
         ]),
         SystemIcon::Type(ext) => type_icon(ext, px).or_else(|| themed(&BLANK)),
         SystemIcon::Drive(_) => themed(&["drive-harddisk"]),
+        // Only Windows lists cloud folders and WSL distros.
+        SystemIcon::Cloud(_) | SystemIcon::Wsl(_) => None,
     }
 }
 

@@ -1997,6 +1997,8 @@ impl Shell for WinShell {
             // own icon has the cross for it (#1972).
             SystemIcon::Drive(root) if net::is_unconnected(root) => None,
             SystemIcon::Drive(root) => icons::drive(root, px),
+            SystemIcon::Cloud(path) => cloud_icon(path, px),
+            SystemIcon::Wsl(root) => wsl_icon(root, px),
         }
     }
 
@@ -4284,10 +4286,12 @@ fn cloud_roots() -> Vec<crate::cloud_places::SyncRoot> {
             let label = crate::cloud_places::root_label(&name, folder);
             let id = root.Id()?.to_string();
             let provider = id.split('!').next().unwrap_or_default().to_owned();
+            let icon = root.IconResource().ok().map(|icon| icon.to_string());
             Ok(crate::cloud_places::SyncRoot {
                 provider,
                 label,
                 path,
+                icon: icon.filter(|icon| !icon.is_empty()),
             })
         };
         Ok(crate::cloud_places::gather((0..roots.Size()?).map(one)))
@@ -4373,47 +4377,66 @@ fn pinned_cloud_folders() -> Vec<crate::cloud_places::Pinned> {
     let mut out = Vec::new();
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for clsid in reg_subkeys(hive, NAMESPACE) {
-            // Per-user classes win over machine ones, as in HKEY_CLASSES_ROOT.
-            let class = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
-                .into_iter()
-                .map(|h| (h, format!(r"Software\Classes\CLSID\{clsid}")))
-                .find(|(h, k)| reg_key_exists(*h, k));
-            let Some((h, class)) = class else { continue };
-            if read_reg_dword(h, &class, "System.IsPinnedToNameSpaceTree") != Some(1) {
+            let class = format!(r"Software\Classes\CLSID\{clsid}");
+            // Per-user values win over machine ones, as in HKEY_CLASSES_ROOT: each on its own, as
+            // the user's part of a class may hold only what differs.
+            let hives = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE];
+            let text = |key: &str, value: &str| {
+                let mut read = hives.iter().filter_map(|&h| read_reg_string(h, key, value));
+                read.find(|text| !text.is_empty())
+            };
+            let is_pinned = hives
+                .iter()
+                .find_map(|&h| read_reg_dword(h, &class, "System.IsPinnedToNameSpaceTree"));
+            if is_pinned != Some(1) {
                 continue;
             }
             let bag = format!(r"{class}\Instance\InitPropertyBag");
-            let target = read_reg_string(h, &bag, "TargetFolderPath")
+            let target = text(&bag, "TargetFolderPath")
                 .map(|p| PathBuf::from(expand_env(&p)))
                 .or_else(|| {
-                    let id = read_reg_string(h, &bag, "TargetKnownFolder")?;
+                    let id = text(&bag, "TargetKnownFolder")?;
                     known_folder(&GUID::try_from(id.trim_matches(['{', '}'])).ok()?)
                 });
             let Some(path) = target else { continue };
-            let label = read_reg_string(h, &class, "").unwrap_or_else(|| {
+            let label = text(&class, "").unwrap_or_else(|| {
                 path.file_name()
                     .map_or_default(|n| n.to_string_lossy().into_owned())
             });
-            out.push(crate::cloud_places::Pinned { label, path });
+            let icon = text(&format!(r"{class}\DefaultIcon"), "");
+            out.push(crate::cloud_places::Pinned { label, path, icon });
         }
     }
     out
 }
 
-/// Whether a registry key exists. Read only.
-fn reg_key_exists(root: windows::Win32::System::Registry::HKEY, key: &str) -> bool {
-    use windows::Win32::System::Registry::{HKEY, KEY_READ, RegOpenKeyExW};
-    use windows::core::Owned;
-    let name = wide(key);
-    let mut handle = HKEY::default();
-    // SAFETY: name is NUL-terminated; the handle is closed right away.
-    let opened =
-        unsafe { RegOpenKeyExW(root, PCWSTR(name.as_ptr()), None, KEY_READ, &raw mut handle) };
-    if opened.is_ok() {
-        // SAFETY: RegOpenKeyExW just opened this key for us; dropping the Owned closes it, once.
-        drop(unsafe { Owned::new(handle) });
+/// The icon File Explorer's navigation pane has for the cloud folder `path`, about `px` pixels
+/// wide. Only reads what its provider registered and the icon's file. Background thread.
+fn cloud_icon(path: &Path, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+    crate::cloud_places::icon(path, &pinned_cloud_folders(), cloud_roots, |icon| {
+        arke_platform::windows::icons::registered_icon(icon, px)
+    })
+}
+
+#[cfg(test)]
+mod cloud_icon_live {
+    /// Every cloud folder this PC lists has an icon of its own.
+    #[test]
+    #[ignore = "needs a cloud folder in File Explorer's navigation pane"]
+    fn listed_cloud_folders_have_their_icons() {
+        let listed =
+            crate::cloud_places::pick(&super::cloud_roots(), &super::pinned_cloud_folders());
+        assert!(!listed.is_empty(), "no cloud folder");
+        let mut seen = Vec::new();
+        for (label, path) in listed {
+            for px in [16, 32, 256] {
+                assert!(super::cloud_icon(&path, px).is_some(), "{label} at {px}");
+            }
+            let icon = super::cloud_icon(&path, 32).unwrap();
+            assert!(!seen.contains(&icon), "{label} has another's");
+            seen.push(icon);
+        }
     }
-    opened.is_ok()
 }
 
 /// `%USERPROFILE%\x` and the like, expanded.
@@ -4427,6 +4450,42 @@ fn expand_env(text: &str) -> String {
         return text.to_owned();
     }
     String::from_utf16_lossy(&buf[..len.saturating_sub(1)])
+}
+
+/// Where WSL keeps its installed distros, under `HKEY_CURRENT_USER`.
+const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+
+/// The logo of the WSL distro with the root `root`, about `px` pixels wide: the `shortcut.ico` WSL
+/// puts in the distro's folder on this PC (`BasePath`) for its Start menu entry. `None` for one
+/// without it, as older ones are. WSL isn't started. Background thread.
+fn wsl_icon(root: &Path, px: u32) -> Option<arke_core::thumbs::Thumbnail> {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    let distro = wsl_distro_of(root)?;
+    let base = reg_subkeys(HKEY_CURRENT_USER, LXSS)
+        .into_iter()
+        .find_map(|id| {
+            let key = format!(r"{LXSS}\{id}");
+            let name = read_reg_string(HKEY_CURRENT_USER, &key, "DistributionName")?;
+            name.trim()
+                .eq_ignore_ascii_case(&distro)
+                .then(|| read_reg_string(HKEY_CURRENT_USER, &key, "BasePath"))?
+        })?;
+    let icon = arke_core::path::unverbatim(Path::new(&base)).join("shortcut.ico");
+    arke_platform::windows::icons::registered_icon(icon.to_str()?, px)
+}
+
+/// The distro whose root is `root` (`Ubuntu` of `\\wsl.localhost\Ubuntu`).
+fn wsl_distro_of(root: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match root.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::UNC(_, distro) | Prefix::VerbatimUNC(_, distro) => {
+                Some(distro.to_str()?.to_owned())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The place of the WSL distro `name`.
@@ -4444,7 +4503,6 @@ fn wsl_place(name: String) -> Place {
 /// Called from a background thread.
 fn wsl_distros() -> Vec<String> {
     use windows::Win32::System::Registry::HKEY_CURRENT_USER;
-    const LXSS: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
     let distros = reg_subkeys(HKEY_CURRENT_USER, LXSS).into_iter().map(|id| {
         let key = format!(r"{LXSS}\{id}");
         let name = read_reg_string(HKEY_CURRENT_USER, &key, "DistributionName");
@@ -4499,7 +4557,38 @@ mod pin_flag_tests {
 
 #[cfg(test)]
 mod wsl_tests {
-    use super::wsl_names;
+    use std::path::Path;
+
+    use super::{wsl_distro_of, wsl_names};
+
+    #[test]
+    fn a_distro_is_told_by_its_root() {
+        for root in [
+            r"\\wsl.localhost\Ubuntu-26.04",
+            r"\\wsl$\Ubuntu-26.04\",
+            r"\\?\UNC\wsl$\Ubuntu-26.04",
+        ] {
+            let distro = wsl_distro_of(Path::new(root));
+            assert_eq!(distro.as_deref(), Some("Ubuntu-26.04"), "{root}");
+        }
+        assert_eq!(wsl_distro_of(Path::new(r"C:\Ubuntu")), None);
+    }
+
+    /// The distros of this PC have their logos, and one that isn't there has none.
+    #[test]
+    #[ignore = "needs a WSL distro with a shortcut.ico"]
+    fn installed_distros_have_their_logos() {
+        let distros = super::wsl_distros();
+        assert!(!distros.is_empty(), "no distro");
+        for distro in distros {
+            let root = super::wsl_place(distro).path;
+            for px in [16, 32, 256] {
+                assert!(super::wsl_icon(&root, px).is_some(), "{root:?} at {px}");
+            }
+        }
+        let none = super::wsl_place("arke-no-such-distro".into()).path;
+        assert!(super::wsl_icon(&none, 32).is_none());
+    }
 
     /// Installed distros are listed by name; ones being installed or removed, nameless ones and
     /// names that can't be a share are not (#734: read from the registry, not `wsl.exe`).

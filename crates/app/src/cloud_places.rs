@@ -13,7 +13,7 @@
 //!   and the roots of one that pinned nothing, as a provider whose "show it in This PC" is turned
 //!   off may leave its sync root behind and only take its pin away (#1238).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use arke_core::path::{key, key_within};
 
@@ -24,6 +24,8 @@ pub(crate) struct SyncRoot {
     pub(crate) provider: String,
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+    /// The icon its provider registered, as `file,index` or `@{…}`.
+    pub(crate) icon: Option<String>,
 }
 
 /// The sync roots as they were read one by one, each path once. One that couldn't be read costs
@@ -40,18 +42,43 @@ pub(crate) fn gather<E: std::fmt::Debug>(
                 continue;
             }
         };
-        if !out.iter().any(|r| r.path == root.path) {
+        let at = key(&root.path);
+        if !out.iter().any(|r| key(&r.path) == at) {
             out.push(root);
         }
     }
     out
 }
 
-/// A folder pinned to the navigation pane: its name there and its target.
+/// A folder pinned to the navigation pane: its name there, its target and its icon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Pinned {
     pub(crate) label: String,
     pub(crate) path: PathBuf,
+    /// As `file,index` or `@{…}`.
+    pub(crate) icon: Option<String>,
+}
+
+/// The icon of the listed cloud folder `path`, as `read` gets it from what was registered: the
+/// one it is pinned with, which the navigation pane shows, else that of a sync root there. The
+/// `roots` are asked for only when the pin's can't be read.
+pub(crate) fn icon<T>(
+    path: &Path,
+    pinned: &[Pinned],
+    roots: impl FnOnce() -> Vec<SyncRoot>,
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let at = key(path);
+    pinned
+        .iter()
+        .filter(|p| key(&p.path) == at)
+        .find_map(|p| read(p.icon.as_deref()?))
+        .or_else(|| {
+            roots()
+                .iter()
+                .filter(|r| key_within(&key(&r.path), &at))
+                .find_map(|r| read(r.icon.as_deref()?))
+        })
 }
 
 /// What a sync root is called: its folder's own name (#801), so a folder named `工作專案` synced
@@ -70,12 +97,14 @@ pub(crate) fn root_label(display_name: &str, folder: String) -> String {
 /// The cloud folders to list, as (label, path), in the order of the sync roots.
 pub(crate) fn pick(roots: &[SyncRoot], pinned: &[Pinned]) -> Vec<(String, PathBuf)> {
     let pinned_keys: Vec<String> = pinned.iter().map(|p| key(&p.path)).collect();
-    // The pinned folder each root is shown through, if any.
+    // The pinned folder each root is shown through, if any: the innermost, the first of equals.
     let through: Vec<Option<usize>> = roots
         .iter()
         .map(|r| {
             let k = key(&r.path);
-            pinned_keys.iter().position(|p| key_within(&k, p))
+            (0..pinned_keys.len())
+                .filter(|&pin| key_within(&k, &pinned_keys[pin]))
+                .min_by_key(|&pin| std::cmp::Reverse(pinned_keys[pin].len()))
         })
         .collect();
     let mut out: Vec<(String, PathBuf)> = Vec::new();
@@ -105,6 +134,7 @@ mod tests {
             provider: provider.into(),
             label: label.into(),
             path: path.into(),
+            icon: None,
         }
     }
 
@@ -112,7 +142,36 @@ mod tests {
         Pinned {
             label: label.into(),
             path: path.into(),
+            icon: None,
         }
+    }
+
+    /// The pin's own icon goes first, as in the navigation pane; a sync root's stands in for one
+    /// that is missing or can't be read, and another folder's never does.
+    #[test]
+    fn a_folder_has_the_icon_it_is_pinned_with() {
+        let phone = Path::new("/me/Phone");
+        let with = |icon: &str| Some(icon.to_owned());
+        let mut pinned = [pin("Drive", "/me/Drive"), pin("Phone", "/me/Phone")];
+        pinned[0].icon = with("drive.ico");
+        pinned[1].icon = with("pin.ico");
+        let mut roots = vec![
+            root("D", "Drive", "/me/Drive"),
+            root("P", "1", "/me/Phone/1"),
+        ];
+        roots[0].icon = with("drive.ico");
+        roots[1].icon = with("root.ico");
+        let read = |icon: &str| (icon != "gone.ico").then(|| icon.to_owned());
+
+        let unasked = || panic!("the pin's icon is enough");
+        assert_eq!(icon(phone, &pinned, unasked, read), with("pin.ico"));
+        for none in [None, with("gone.ico")] {
+            pinned[1].icon = none;
+            let found = icon(phone, &pinned, || roots.clone(), read);
+            assert_eq!(found, with("root.ico"));
+        }
+        roots[1].icon = None;
+        assert_eq!(icon(phone, &pinned, || roots.clone(), read), None);
     }
 
     fn labels(list: &[(String, PathBuf)]) -> Vec<&str> {
@@ -130,6 +189,29 @@ mod tests {
         ];
         let kept: Vec<String> = gather(read).into_iter().map(|r| r.label).collect();
         assert_eq!(kept, ["OneDrive", "Other"]);
+    }
+
+    /// Windows may spell one folder two ways.
+    #[test]
+    #[cfg_attr(not(windows), ignore = "written with Windows paths")]
+    fn a_root_spelled_otherwise_is_listed_once() {
+        let read: Vec<Result<SyncRoot, &str>> = vec![
+            Ok(root("OneDrive", "first", r"C:\Users\me\OneDrive")),
+            Ok(root("OneDrive", "again", r"c:\users\me\onedrive\")),
+        ];
+        let kept: Vec<String> = gather(read).into_iter().map(|r| r.label).collect();
+        assert_eq!(kept, ["first"]);
+    }
+
+    /// Of pinned folders in one another the innermost shows the root, in whatever order they are
+    /// registered.
+    #[test]
+    fn a_root_is_shown_through_the_innermost_pinned_folder() {
+        let roots = [root("P", "Docs", "/me/Cloud/Work/Docs")];
+        let mut pinned = [pin("Cloud", "/me/Cloud"), pin("Work", "/me/Cloud/Work")];
+        assert_eq!(labels(&pick(&roots, &pinned)), ["Work"]);
+        pinned.reverse();
+        assert_eq!(labels(&pick(&roots, &pinned)), ["Work"]);
     }
 
     #[test]

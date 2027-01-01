@@ -199,8 +199,29 @@ pub fn default_app_icon(ext: &str, px: u32) -> Option<Thumbnail> {
     use windows::Win32::UI::Shell::ASSOCSTR_APPICONREFERENCE;
     let _com = Com::init().ok()?;
     let reference = association_string(ext, ASSOCSTR_APPICONREFERENCE)?;
+    let (file, _) = split_icon_reference(&reference);
+    if is_file_explorer(Path::new(&crate::windows::shell_new::expand(file))) {
+        return None;
+    }
+    referenced(&reference, px)
+}
+
+/// The icon a registration names (`DefaultIcon`, a sync root's `IconResource`), about `px` pixels
+/// wide: `file,index` or a packaged app's `@{…}`. Read as data, as [`resource_icon`] does; one on
+/// the network isn't read, as its server may be away. Background thread.
+pub fn registered_icon(reference: &str, px: u32) -> Option<Thumbnail> {
+    let _com = Com::init().ok()?;
+    let (file, _) = split_icon_reference(reference);
+    if crate::windows::is_network_path(Path::new(&crate::windows::shell_new::expand(file))) {
+        return None;
+    }
+    referenced(reference, px)
+}
+
+/// The icon `reference` names: in a file, or a packaged app's logo (`@{…}`). Needs COM.
+fn referenced(reference: &str, px: u32) -> Option<Thumbnail> {
     if reference.starts_with('@') {
-        let logo = crate::windows::text::resolve_indirect(&reference);
+        let logo = crate::windows::text::resolve_indirect(reference);
         if logo.is_empty() {
             return None;
         }
@@ -211,11 +232,8 @@ pub fn default_app_icon(ext: &str, px: u32) -> Option<Thumbnail> {
         let bytes = std::fs::read(logo).ok()?;
         return decode_thumbnail(&bytes, px.max(16)).ok();
     }
-    let (file, index) = split_icon_reference(&reference);
+    let (file, index) = split_icon_reference(reference);
     let file = crate::windows::shell_new::expand(file);
-    if is_file_explorer(Path::new(&file)) {
-        return None;
-    }
     resource_icon(Path::new(&file), index, px)
 }
 

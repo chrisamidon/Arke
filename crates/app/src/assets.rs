@@ -97,7 +97,10 @@ pub(crate) fn archive_visual(ext: &str, size: Pixels) -> AnyElement {
 /// icon it was given in Windows, and with a lock while BitLocker has it locked or a cross while it
 /// isn't connected; a server by what it speaks. With the system's icons
 /// ([`crate::system_look`]) a drive has the system's, which shows all of that itself; only one
-/// that isn't connected keeps Arke's, as the system isn't asked about it.
+/// that isn't connected keeps Arke's, as the system isn't asked about it. A cloud folder has the
+/// icon its provider gave it with either look, as a drive given one does: a phone linked with
+/// Phone Link is a cloud folder to Windows, and only that icon tells it is a phone. So has a WSL
+/// distro its logo.
 pub(crate) fn place_visual(
     path: &Path,
     icon: Icon,
@@ -116,6 +119,14 @@ pub(crate) fn place_visual(
             size,
             move || own_place_visual(&root, icon, size, color),
         );
+    }
+    let own = match icon {
+        Icon::Cloud => Some(SystemIcon::Cloud(path.to_path_buf())),
+        Icon::Terminal if arke_core::net::is_wsl(path) => Some(SystemIcon::Wsl(path.to_path_buf())),
+        _ => None,
+    };
+    if let Some(own) = own {
+        return system_look::sample(own, size, move || tinted(icon, size, color));
     }
     own_place_visual(path, icon, size, color)
 }

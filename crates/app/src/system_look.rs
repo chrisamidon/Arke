@@ -251,6 +251,15 @@ pub(crate) fn reread_drives(cx: &mut App) {
     reread(|of| matches!(of, SystemIcon::Drive(_)), cx);
 }
 
+/// The places were listed again: a provider may have given its cloud folder another icon, as Phone
+/// Link does for a phone that is linked again, and a WSL distro may have been installed anew.
+pub(crate) fn reread_places(cx: &mut App) {
+    reread(
+        |of| matches!(of, SystemIcon::Cloud(_) | SystemIcon::Wsl(_)),
+        cx,
+    );
+}
+
 /// The icons that `which` names may have changed: each is read again when it is next drawn, and
 /// shown as it was until then.
 pub(crate) fn reread(which: impl Fn(&SystemIcon) -> bool, cx: &mut App) {
@@ -340,7 +349,8 @@ pub(crate) fn icon(
     sample(of(), side, arke)
 }
 
-/// [`icon`] whether or not the system's icons are on: to show what they look like.
+/// [`icon`] whether or not the system's icons are on: to show what they look like, and for what
+/// has an icon of its own in either look (a cloud folder, a WSL distro).
 pub(crate) fn sample(
     of: SystemIcon,
     side: Pixels,

@@ -873,6 +873,10 @@ pub(crate) enum SystemIcon {
     Type(String),
     /// The drive with this root.
     Drive(PathBuf),
+    /// The cloud folder ([`PlaceKind::Cloud`]) at this path: what its provider gave it.
+    Cloud(PathBuf),
+    /// The WSL distro ([`PlaceKind::Wsl`]) with this root: its own logo.
+    Wsl(PathBuf),
 }
 
 /// The operation that redoes `op` once its undo `undo` has run: it replays what actually completed

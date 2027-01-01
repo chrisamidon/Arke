@@ -109,6 +109,51 @@ fn everything_has_the_systems_icons(cx: &mut TestAppContext) {
     }
 }
 
+/// A cloud folder has its provider's icon with Arke's icons too, so a linked phone looks like one,
+/// and a WSL distro its logo; they are read again when the places are listed again.
+#[gpui::test]
+#[cfg_attr(not(windows), ignore = "written with Windows paths")]
+fn cloud_folders_and_distros_have_their_own_icons(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(DIR, vec![file("a.txt", 1)]);
+    let shell = Arc::new(FakeShell::default());
+    let phone = PathBuf::from(r"C:\Users\me\CrossDevice\Phone");
+    let distro = PathBuf::from(r"\\wsl.localhost\Ubuntu");
+    shell.extra_places.lock().extend([
+        Place {
+            label: "Phone".into(),
+            path: phone.clone(),
+            kind: PlaceKind::Cloud,
+        },
+        Place {
+            label: "Ubuntu".into(),
+            path: distro.clone(),
+            kind: PlaceKind::Wsl,
+        },
+    ]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::clone(&shell), DIR);
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", |v| loaded(DIR)(v) && v.places.len() > 1);
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(900.)));
+    let own = [SystemIcon::Cloud(phone), SystemIcon::Wsl(distro)];
+    wait_drawn(cx, &own);
+    let asked = || shell.system_icons.lock().clone();
+    assert!(
+        asked().iter().all(|of| own.contains(of)),
+        "the rest is Arke's"
+    );
+
+    let before = asked().len();
+    cx.update(|_, cx| crate::system_look::reread_places(cx));
+    draw(cx);
+    for of in &own {
+        assert!(drawn_with(cx, of), "{of:?}: as it was until it is read");
+    }
+    wait_shell_in(cx, "both are read again", || {
+        own.iter().all(|of| asked()[before..].contains(of))
+    });
+}
+
 /// Kinds that look the same share one picture; another size is another picture.
 #[test]
 fn kinds_that_look_alike_share_a_picture() {
